@@ -23,15 +23,45 @@ class Hub:
         self.history = History(settings, self.registry)
         self.jobs = Jobs(self.registry, settings, self.history)
 
+    def metadata_status(self, history=None):
+        history = history or self.history
+        paths = {}
+        for key in history.roots:
+            try:
+                paths[key] = history.metadata_paths(key)
+            except (HubError, OSError, ValueError, RuntimeError):
+                # A missing remote dependency must not hide otherwise usable targets.
+                paths[key] = []
+        return paths
+
     def status(self):
-        return {"agents": self.registry.describe(), "workspaces": self.settings.data["workspaces"],
+        # Keep one generation of targets throughout a request. Remote probes
+        # can take time, so release the refresh lock before doing any I/O.
+        with self.jobs.lock:
+            registry, history = self.registry, self.history
+        return {"agents": registry.describe(), "workspaces": self.settings.data["workspaces"],
                 "runtimes": [{"id": "local", "label": "本机", "kind": "local"}] +
-                            [{"id": r.id, "label": r.label, "kind": r.kind} for r in self.registry.runtimes.values()],
+                            [{"id": r.id, "label": r.label, "kind": r.kind} for r in registry.runtimes.values()],
                 "workspace_by_runtime": dict(self.settings.data["runtime_workspaces"], local=self.settings.data["workspaces"]),
-                "runtime_errors": self.registry.runtime_errors,
-                "history_roots": {k: str(v) for k, v in self.history.roots.items()},
-                "magpie": self.registry.magpie[0] if self.registry.magpie else None,
+                "runtime_errors": registry.runtime_errors,
+                "history_roots": {k: str(v) for k, v in history.roots.items()},
+                "history_metadata_paths": self.metadata_status(history),
+                "models_by_agent": {k: registry.models(k) for k in registry.items},
+                "magpie": registry.magpie[0] if registry.magpie else None,
                 "mode": "local-cli", "model_gateway": False}
+
+    def refresh(self):
+        with self.jobs.lock:
+            if any(not job.finished.is_set() for job in self.jobs.items.values()):
+                raise HubError("busy", "请先等待或停止当前任务，再重新检测运行环境")
+        registry = Registry(self.settings)
+        history = History(self.settings, registry)
+        with self.jobs.lock:
+            if any(not job.finished.is_set() for job in self.jobs.items.values()):
+                raise HubError("busy", "有任务正在运行，本次检测结果未替换现有连接")
+            self.registry, self.history = registry, history
+            self.jobs.registry, self.jobs.history = registry, history
+        return self.status()
 
     def add_workspace(self, path, runtime_id="local"):
         if runtime_id == "local":
@@ -56,7 +86,7 @@ class Hub:
             return self.history.read(str(args.get("session", "")), *page(args))
         if name == "message_send":
             return self.jobs.start(args.get("agent"), args.get("message"), args.get("workspace", ""),
-                                   args.get("session_id"))
+                                   args.get("session_id"), args.get("model"))
         if name == "job_poll":
             try:
                 after = int(args.get("after", 0))

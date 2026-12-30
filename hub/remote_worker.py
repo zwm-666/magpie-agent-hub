@@ -2,12 +2,220 @@ import json
 import os
 import sqlite3
 import sys
+import re
+from itertools import islice
 from pathlib import Path
+
+try:
+    import tomllib
+except ImportError:  # Python 3.9 and 3.10
+    tomllib = None
 
 MAX_LINE = 2 * 1024 * 1024
 MAX_FILES = 10000
 MAX_TEXT = 64000
 AGENTS = ("codex", "claude", "hermes")
+MAX_NATIVE_READ = 2 * 1024 * 1024
+MAX_NATIVE_LINES = 10000
+MAX_MODELS = 500
+MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+\-]{0,199}$")
+
+
+def native_reparse(path):
+    try:
+        info = Path(path).lstat()
+    except OSError:
+        return True
+    return Path(path).is_symlink() or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def native_read_file(path):
+    if native_reparse(path) or not path.is_file():
+        return None
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(MAX_NATIVE_READ + 1)
+    except (OSError, UnicodeError):
+        return None
+    return data if len(data) <= MAX_NATIVE_READ else None
+
+
+def native_config_root(home):
+    path = Path(home)
+    if not path.is_absolute() or "\x00" in str(path) or len(str(path)) > 4096:
+        fail("配置根路径无效")
+    if native_reparse(path):
+        fail("配置根不能是符号链接或重解析点")
+    path = Path(os.path.realpath(str(path)))
+    if not path.is_dir():
+        fail("配置根不存在或不是目录")
+    return path
+
+
+def native_valid_id(value):
+    return value if isinstance(value, str) and MODEL_ID.fullmatch(value) else None
+
+
+def native_visible(item):
+    if not isinstance(item, dict):
+        return False
+    if any(item.get(key) is True for key in ("hidden", "disabled", "is_hidden")):
+        return False
+    if any(item.get(key) is False for key in ("available", "enabled", "is_available")):
+        return False
+    for key in ("visibility", "status"):
+        value = item.get(key)
+        if isinstance(value, str) and value.strip().lower() in (
+                "hide", "hidden", "none", "unavailable", "disabled", "off", "unlisted"):
+            return False
+    return True
+
+
+def native_models(data):
+    try:
+        value = json.loads(data.decode("utf-8"))
+    except (ValueError, UnicodeError):
+        return []
+    if isinstance(value, dict):
+        value = value.get("models")
+    return native_model_items(value, "slug", "display_name")
+
+
+def native_model_items(value, id_key, name_key):
+    if not isinstance(value, list):
+        return []
+    result, seen = [], set()
+    for item in value[:MAX_MODELS * 2]:
+        if not native_visible(item):
+            continue
+        model_id = native_valid_id(item.get(id_key))
+        if not model_id or model_id in seen:
+            continue
+        name = item.get(name_key)
+        if not isinstance(name, str) or not name.strip():
+            name = model_id
+        result.append({"id": model_id, "name": name[:200]})
+        seen.add(model_id)
+        if len(result) >= MAX_MODELS:
+            break
+    return result
+
+
+def native_current(data):
+    try:
+        text = data.decode("utf-8")
+        if tomllib is not None:
+            return native_valid_id(tomllib.loads(text).get("model"))
+    except (ValueError, RecursionError):
+        return None
+    # Without a TOML parser only accept simple top-level assignments. Stop
+    # before a multiline string can be mistaken for another setting.
+    for line in text.split("\n"):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") or '"""' in line or "'''" in line:
+            break
+        match = re.fullmatch(r"""model\s*=\s*(["'])([^"']*)\1\s*(?:#.*)?""", line)
+        if match:
+            return native_valid_id(match.group(2))
+    return None
+
+
+def native_read_models(agent, root):
+    if agent != "codex":
+        return {"items": [], "current": None, "source": "unsupported"}
+    # A fresh installation can have a model cache before its first session.
+    if not isinstance(root, str) or not root.startswith("/") or "\x00" in root:
+        fail("路径必须是绝对路径")
+    path = Path(root)
+    if path.is_symlink() or (path.exists() and not path.is_dir()):
+        fail("历史 root 不能是符号链接或普通文件")
+    config_root = native_config_root(path.parent)
+    return native_models_from_home(config_root)
+
+
+def native_models_from_home(config_root):
+    cache = native_read_file(config_root / "models_cache.json")
+    config = native_read_file(config_root / "config.toml")
+    return {"items": native_models(cache) if cache is not None else [],
+            "current": native_current(config) if config is not None else None,
+            "source": "models_cache" if cache is not None else ("config" if config is not None else "default")}
+
+
+def native_metadata_paths(agent, root):
+    if agent != "codex":
+        return []
+    path = Path(root)
+    candidate = path.parent / "session_index.jsonl"
+    try:
+        info = candidate.lstat()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return []
+    else:
+        if candidate.is_symlink() or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            return []
+    return [str(candidate)]
+
+
+def native_title(entry, agent):
+    if not isinstance(entry, dict):
+        return None
+    if agent == "codex":
+        payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else {}
+        kind = entry.get("type")
+        if kind == "event_msg":
+            kind = payload.get("type")
+        if kind not in ("session_meta", "thread_name", "thread_name_updated", "session_title", "title"):
+            return None
+        values = (payload.get("thread_name"), payload.get("title"),
+                  entry.get("thread_name"), entry.get("title"))
+    elif agent == "claude":
+        values = (entry.get("custom-title"), entry.get("customTitle"))
+        if entry.get("type") in ("custom-title", "title", "session_meta"):
+            values += (entry.get("title"),)
+    else:
+        values = (entry.get("title"),)
+    for value in values:
+        if isinstance(value, str) and value.strip():
+            return value.strip().replace("\n", " ")[:100]
+    return None
+
+
+def native_index_titles(path):
+    path = Path(path)
+    if native_reparse(path) or not path.is_file():
+        return {}
+    # The index is append-only. Bound the read at the end so new renames
+    # remain visible and never parse a fragment at the start of the window.
+    try:
+        with path.open("rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            start = max(0, size - MAX_NATIVE_READ - 1)
+            stream.seek(start)
+            data = stream.read(size - start)
+            if size > MAX_NATIVE_READ:
+                data = data.partition(b"\n")[2]
+    except OSError:
+        return {}
+    result = {}
+    for line in data.rstrip(b"\r\n").rsplit(b"\n", MAX_NATIVE_LINES)[-MAX_NATIVE_LINES:]:
+        try:
+            item = json.loads(line.decode("utf-8"))
+        except (ValueError, UnicodeError):
+            continue
+        if not isinstance(item, dict):
+            continue
+        sid = item.get("id") or item.get("session_id") or item.get("sessionId")
+        title = item.get("thread_name", item.get("title"))
+        if isinstance(sid, str) and sid and isinstance(title, str):
+            if title.strip():
+                result[sid] = title.strip().replace("\n", " ")[:100]
+            else:
+                result.pop(sid, None)
+    return result
 
 
 def fail(message):
@@ -143,40 +351,47 @@ def files(root, suffix):
     return result
 
 
+def transcript_metadata(agent, records):
+    """Use the latest explicit title in the bounded transcript prefix."""
+    session_id, cwd, title = "", "", None
+    for entry in islice(records, 1000):
+        if agent == "codex" and entry.get("type") == "session_meta":
+            payload = entry.get("payload")
+            if isinstance(payload, dict):
+                session_id = str(payload.get("id") or session_id)
+                cwd = str(payload.get("cwd") or cwd)
+        elif agent == "claude":
+            session_id = str(entry.get("sessionId") or session_id)
+            cwd = str(entry.get("cwd") or cwd)
+        title = native_title(entry, agent) or title
+    if not session_id:
+        return None
+    return {"id": agent + ":" + session_id, "agent": agent, "session_id": session_id,
+            "title": title or session_id, "title_source": "session_jsonl" if title else "session_id",
+            "cwd": cwd}
+
+
 def session_rows(agent, root):
     rows = {}
+    index_titles = native_index_titles(Path(root).parent / "session_index.jsonl") if agent == "codex" else {}
     for path in files(root, ".jsonl"):
         if agent == "claude" and (any(part.lower() == "subagents" for part in path.parts) or
                                   path.name.lower().startswith("agent-")):
             continue
-        session_id = ""
-        cwd = ""
-        title = ""
         try:
             updated = path.stat().st_mtime
         except OSError:
             continue
-        for number, entry in enumerate(json_records(path)):
-            if agent == "codex" and entry.get("type") == "session_meta":
-                payload = entry.get("payload") or {}
-                if not isinstance(payload, dict):
-                    continue
-                session_id = str(payload.get("id") or session_id)
-                cwd = str(payload.get("cwd") or cwd)
-            elif agent == "claude":
-                session_id = str(entry.get("sessionId") or session_id)
-                cwd = str(entry.get("cwd") or cwd)
-            message = public_message(agent, entry)
-            if message and message["role"] == "user" and not title:
-                title = message["text"].replace("\n", " ")[:100]
-            if (session_id and title) or number >= 79:
-                break
-        if session_id:
-            row = {"id": agent + ":" + session_id, "agent": agent, "session_id": session_id,
-                   "title": title or session_id, "cwd": cwd, "updated": updated, "_path": str(path)}
-            old = rows.get(session_id)
-            if old is None or row["updated"] >= old["updated"]:
-                rows[session_id] = row
+        row = transcript_metadata(agent, json_records(path))
+        if not row:
+            continue
+        session_id = row["session_id"]
+        if session_id in index_titles:
+            row["title"], row["title_source"] = index_titles[session_id], "session_index"
+        row.update(updated=updated, _path=str(path))
+        old = rows.get(session_id)
+        if old is None or updated >= old["updated"]:
+            rows[session_id] = row
     result = list(rows.values())
     result.sort(key=lambda item: item["updated"], reverse=True)
     return result
@@ -271,9 +486,10 @@ def hermes_sessions(root, offset, limit):
             if not sid:
                 continue
             updated = item.get("last_activity_at") or item.get("started_at") or ""
+            title = native_title(item, "hermes")
             rows.append({"id": "hermes:" + sid, "agent": "hermes", "session_id": sid,
-                         "title": str(item.get("title") or sid)[:100], "cwd": str(item.get("cwd") or ""),
-                         "updated": updated})
+                         "title": title or sid, "title_source": "hermes" if title else "session_id",
+                         "cwd": str(item.get("cwd") or ""), "updated": updated})
         return {"items": rows[offset:offset + limit], "total": len(rows),
                 "offset": offset, "limit": limit}
     finally:
@@ -363,12 +579,16 @@ def handle(payload):
     operation = payload.get("op")
     if operation == "workspace":
         return {"path": absolute_dir(payload.get("path"))}
-    if operation not in ("sessions", "read"):
+    if operation not in ("sessions", "read", "models", "metadata_paths"):
         fail("操作不受支持")
     agent = payload.get("agent")
     if agent not in AGENTS:
         fail("Agent 不受支持")
+    if operation == "models":
+        return native_read_models(agent, payload.get("root"))
     root = safe_root(payload.get("root"))
+    if operation == "metadata_paths":
+        return {"paths": native_metadata_paths(agent, root)}
     offset, limit = page(payload)
     if agent == "hermes":
         if operation == "sessions":

@@ -1,4 +1,5 @@
 import json
+import subprocess
 import sys
 import unittest
 from unittest.mock import patch
@@ -67,6 +68,31 @@ class ContextTests(Fixture):
         self.assertNotIn("--model", job.argv)
         self.assertEqual(job.poll()["agent"], self.target)
         self.assertTrue(any(e.get("text") == "合成回复：容器合成消息" for e in job.poll()["events"]))
+
+    def test_remote_models_only_expose_public_fields_and_valid_choices(self):
+        self.registry.probing_enabled = True
+        self.registry.get(self.target).help_text += " --model"
+        worker_result = {"items": [{"id": "visible", "name": "Visible", "extra": "PRIVATE"},
+                                   {"id": "hidden", "visibility": "hide"}, {}, None, {"id": "--flag"}],
+                         "current": "visible", "source": "models_cache", "config": {"extra": "PRIVATE"}}
+        with patch.object(self.runtime, "request", return_value=worker_result):
+            models = self.hub.status()["models_by_agent"][self.target]
+        self.assertEqual(models, {"items": [{"id": "visible", "name": "Visible"}],
+                                  "current": "visible", "source": "models_cache"})
+        with self.assertRaises(HubError) as error:
+            self.hub.jobs.start(self.target, "hello", "/project", model="hidden")
+        self.assertEqual(error.exception.code, "invalid_model")
+        self.assertFalse(self.hub.jobs.items)
+
+    def test_remote_timeout_does_not_break_other_targets(self):
+        self.registry.probing_enabled = True
+        self.registry.get(self.target).help_text += " --model"
+        with patch.object(self.runtime, "request", side_effect=subprocess.TimeoutExpired("worker", 1)):
+            status = self.hub.status()
+        self.assertEqual(status["models_by_agent"][self.target]["items"], [])
+        self.assertEqual(status["history_metadata_paths"][self.target], [])
+        local = next(agent for agent in status["agents"] if agent["id"] == "codex")
+        self.assertTrue(local["capabilities"]["send"])
 
 
 if __name__ == "__main__":

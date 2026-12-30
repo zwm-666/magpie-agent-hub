@@ -1,5 +1,20 @@
 # Magpie Agent Hub 验证记录
 
+## 0.2.0 更新验收
+
+- Windows Python 3.9：88 项测试，76 项执行通过，12 项因 Linux 专用路径、进程组或符号链接权限跳过。端口占用回退测试发现 Windows 地址复用差异，修复为独占绑定后完整复验通过。
+- Docker Linux Python 3.11：88 项全部通过，无跳过，包括独立源码 worker、符号链接拒绝、原生标题重命名、原生模型投影、刷新恢复、模型白名单与端口复用。
+- 两路容器原生 Codex 完成前端和后端审查修复，实际集成 15 个文件；新增 14 项后端回归。开发沙箱禁止套接字导致的 3 项测试限制，已由独立验收进程在容器内完整补验。
+- Windows 经真实 Docker CLI 完成合成历史、原生标题元数据、原生模型缓存投影、显式模型参数发送、原生会话 ID 续聊和远端取消确认；不以合成回复冒充真实模型结果。
+- 本机 Codex 经插件完成一次真实最小请求，公开回复“连接成功”。请求明确禁止调用工具和读取项目文件。
+- 容器 Codex 的真实最小请求返回 `Not logged in`。本插件没有复制宿主机凭据，也没有改变 Pirten/provider、沙箱或审批配置。容器真实模型连通仍待该环境的原生认证。
+- 本机 Codex 模型列表从原生缓存读取，最新验收过滤隐藏模型后投影出 14 项（此前未过滤 hide/none 状态时为 18 项）；该数量属于当前机器，不是代码中的固定模型表。未验证这些候选模型各自的在线额度。
+- 浏览器离线验收通过：用户右侧与 Agent 左侧身份、原生标题、项目分组、深海蓝主题、模型选择后的合成发送、Agent 显示开关、桌面与窄屏侧栏折叠。修复了侧栏 CSS 污染回复文字颜色和桌面折叠后无法展开的问题。
+- 本地背景选择已实现格式、大小和存储配额检查；容器 Codex 补充了读取失败重选、存储失败恢复及异步覆盖保护，并通过 DOM 模拟验证。文件选择器实测因浏览器连接过期中断；本轮恢复连接仍超时，Windows UI 后备遇到用户正在操作同一窗口，未继续干扰。未声称最新版背景选择、刷新恢复或页面视觉已通过真实浏览器验收。
+- 正式面板已重启加载容器 Codex 的新后端，HTTP 状态确认本机 Codex 可发送、14 个可见模型候选，保留既有 3 项历史授权。
+
+下文保留 0.1.0 发布时的环境与验证记录。
+
 ## 开源发布复核
 
 - 发布前在 Windows Python 3.9.9 重新运行完整测试：52 项，9 项跳过，整体 OK。
@@ -12,7 +27,7 @@
 
 - Windows 宿主机，Python 3.9.9。
 - Docker 开发容器 codex-magpie-work，Python 3.11.2，Linux。
-- Magpie 0.1.7940，本机 CLI 支持 library mcp add/show/rm 与 --local。
+- Magpie 0.1.7940，本机 CLI 支持 library mcp add/show/rm 与 --local；本轮只读帮助复核确认 library mcp agents 的分配语法，未改变分配。
 - Windows 检测到 Codex 及 Hermes；Claude Code 未找到可执行 CLI。
 - Docker 检测到 codex-magpie-work、codex-selection-work。前者检测到 /opt/codex/bin/codex.js，经容器 Node.js 调用。
 - 本次没有运行中的用户 WSL/Ubuntu 发行版。不会自动启动 WSL 或停止的容器。
@@ -69,7 +84,7 @@ python scripts/verify_container.py --label <开发容器名> --source <容器中
 
 ## 明确未验证与限制
 
-- 没有发送真实模型请求，没有验证原生 CLI 当前登录、配额、Pirten/其他 provider 的在线状态。原有登录问题不能据此视为已修复。
+- 0.1.0 发布时未发送真实模型请求；0.2.0 本机 Codex 的真实请求已通过。容器认证、各模型额度和其他 Agent 的在线状态仍未验证成功。
 - WSL 已有发现、参数封装和身份隔离测试，尚未进行真实 Ubuntu/WSL 传输验收。
 - Claude 未安装时不启用发送。Gemini/OpenCode/Pi 目前只检测安装，不提供历史或聊天适配。
 - Hermes 历史为 public-single-session，只提供单个物理会话的公开消息投影。跨压缩轮转的完整 lineage 仍以原生 Hermes 为准。

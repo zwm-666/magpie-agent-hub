@@ -231,10 +231,17 @@ class Jobs:
         self.owned_sessions = set()
         self.lock = threading.RLock()
 
-    def start(self, agent, prompt, workspace, session_id=None):
+    def start(self, agent, prompt, workspace, session_id=None, model=None):
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 100000 or "\x00" in prompt:
             raise HubError("invalid_prompt", "消息不能为空、包含空字符或超过 100000 字符")
-        adapter = self.registry.get(agent)
+        with self.lock:
+            registry, history = self.registry, self.history
+        adapter = registry.get(agent)
+        if model is not None:
+            if not isinstance(model, str):
+                raise HubError("invalid_model", "模型选择必须是原生模型标识")
+            if model and model not in {item["id"] for item in registry.models(agent)["items"]}:
+                raise HubError("invalid_model", "该模型不在此目标的原生模型列表中，请重新检测后选择")
         runtime_id = adapter.runtime.id if adapter.runtime else "local"
         cwd = self.settings.workspace(workspace, runtime_id)
         if adapter.runtime:
@@ -244,11 +251,13 @@ class Jobs:
                 raise HubError("runtime_error", str(exc)[:500])
         if session_id and (agent, session_id) not in self.owned_sessions:
             # Resuming reads an existing conversation, so a history grant is also required.
-            self.history.require(agent)
+            history.require(agent)
         token = secrets.token_hex(16)
-        argv = adapter.argv(session_id, cwd=cwd, job_token=token)
+        argv = adapter.argv(session_id, cwd=cwd, job_token=token, model=model)
         key = (agent, session_id) if session_id else None
         with self.lock:
+            if registry is not self.registry:
+                raise HubError("busy", "准备发送时运行环境已重新检测，请确认目标后重试")
             active = [j for j in self.items.values() if not j.finished.is_set()]
             if len(active) >= 4:
                 raise HubError("busy", "最多同时运行 4 个本地 Agent 进程")

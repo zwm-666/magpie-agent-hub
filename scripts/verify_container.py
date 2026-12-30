@@ -29,28 +29,36 @@ def main():
         target = runtime.id + "/codex"
         spec = hub.registry.remote_targets[target]
         python = spec["python"]
-        fixture = args.source + "/.runtime/transport-fixture"
+        fixture = args.source + "/.runtime/transport-fixture/codex/sessions"
         code = ("from pathlib import Path; import json; p=Path(__import__('sys').argv[1]); p.mkdir(parents=True,exist_ok=True); "
                 "rows=[{'type':'session_meta','payload':{'id':'11111111-1111-4111-8111-111111111111','cwd':str(p)}},"
                 "{'type':'response_item','payload':{'type':'message','role':'user','content':[{'type':'input_text','text':'synthetic transport history'}]}},"
                 "{'type':'response_item','payload':{'type':'message','role':'assistant','phase':'analysis','content':[{'type':'output_text','text':'PRIVATE_SYNTHETIC'}]}}]; "
-                "(p/'fixture.jsonl').write_text(chr(10).join(json.dumps(x) for x in rows)+chr(10),encoding='utf-8')")
+                "(p/'fixture.jsonl').write_text(chr(10).join(json.dumps(x) for x in rows)+chr(10),encoding='utf-8'); "
+                "(p.parent/'session_index.jsonl').write_text(json.dumps({'id':rows[0]['payload']['id'],'thread_name':'Synthetic native title'})+chr(10),encoding='utf-8'); "
+                "(p.parent/'models_cache.json').write_text(json.dumps({'models':[{'slug':'synthetic-native','display_name':'Synthetic Native'}]}),encoding='utf-8')")
         subprocess.run(runtime.wrap([python, "-c", code, fixture]), check=True, timeout=15)
         spec["root"] = fixture
         hub.history.roots[target] = fixture
         settings.grant(target, True)
         sessions = hub.history.sessions(target)
         assert sessions["total"] == 1, sessions
+        assert sessions["items"][0]["title"] == "Synthetic native title", sessions
+        assert hub.history.metadata_paths(target) == [fixture.rsplit("/", 1)[0] + "/session_index.jsonl"]
         content = hub.history.read(sessions["items"][0]["id"])
         assert len(content["items"]) == 1 and "PRIVATE" not in json.dumps(content)
         print("PASS: Docker synthetic history / permission-bound target / private-text filter", flush=True)
         # Replace only this in-memory adapter with the synthetic executable. No real Agent request.
         agent = hub.registry.get(target)
         agent.command = [python, args.source + "/tests/fake_agent.py"]
-        agent.help_text = "exec resume --json"
+        agent.help_text = "exec resume --json --model"
+        agent.resume_help_text = "--json --model"
+        hub.registry._model_cache.pop(target, None)
+        assert hub.registry.models(target)["items"] == [{"id": "synthetic-native", "name": "Synthetic Native"}]
+        print("PASS: standalone Docker worker / native title / native model projection", flush=True)
         hub.add_workspace(fixture, runtime.id)
         def request(text, sid=None):
-            result = hub.jobs.start(target, text, fixture, sid)
+            result = hub.jobs.start(target, text, fixture, sid, "synthetic-native")
             job = hub.jobs.get(result["job_id"])
             if not job.finished.wait(30):
                 job.cancel()

@@ -7,11 +7,16 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import native
 from .settings import HubError
 
 
 NAMES = {"codex": "Codex", "claude": "Claude Code", "hermes": "Hermes",
          "gemini": "Gemini CLI", "opencode": "OpenCode", "pi": "Pi"}
+
+
+def has_option(help_text, option):
+    return re.search(r"(?:^|[\s,\[])" + re.escape(option) + r"(?=$|[\s,=\]])", help_text) is not None
 
 
 def text_content(value):
@@ -78,6 +83,13 @@ class Agent:
     version: str = ""
     runtime: object = None
     remote_python: str = ""
+    resume_help_text: object = None
+
+    def supports_model(self, resume=False):
+        help_text = self.help_text
+        if resume and self.key == "codex" and self.resume_help_text is not None:
+            help_text = self.resume_help_text
+        return has_option(help_text, "--model")
 
     def capabilities(self):
         if not self.command:
@@ -85,8 +97,10 @@ class Agent:
         if self.runtime and not self.remote_python:
             return {"send": False, "resume": False, "stream": False}
         if self.key == "codex":
-            ok = "--json" in self.help_text and "resume" in self.help_text
-            return {"send": ok, "resume": ok, "stream": ok}
+            ok = has_option(self.help_text, "--json")
+            resume = (has_option(self.resume_help_text, "--json") if self.resume_help_text is not None
+                      else "resume" in self.help_text)
+            return {"send": ok, "resume": ok and resume, "stream": ok}
         if self.key == "claude":
             ok = "stream-json" in self.help_text and "--print" in self.help_text
             return {"send": ok, "resume": ok and "--resume" in self.help_text, "stream": ok}
@@ -95,10 +109,23 @@ class Agent:
             return {"send": ok, "resume": ok and "--resume" in self.help_text and "--no-restore-cwd" in self.help_text, "stream": ok}
         return {"send": False, "resume": False, "stream": False}
 
-    def argv(self, session_id=None, cwd=None, job_token=None):
+    def send_problem(self):
+        name = NAMES.get(self.key, self.key)
+        if not self.command:
+            return "agent_missing", name + " 在当前环境未安装或未找到可执行程序。请安装原生 CLI，或切换到已安装它的环境。"
+        if self.runtime and not self.remote_python:
+            return "remote_python_missing", "当前环境缺少 Python 3，请安装后重新检测。"
+        if self.problem:
+            return "probe_failed", self.problem + "；可使用重新检测重试。"
+        if self.key not in ("codex", "claude", "hermes"):
+            return "unsupported", name + " 目前只支持安装检测，尚无聊天适配器。请选择已接入的 Agent。"
+        return "probe_failed", name + " 的帮助输出未确认所需发送参数，请重新检测；仍失败时在原环境检查 CLI --help。"
+
+    def argv(self, session_id=None, cwd=None, job_token=None, model=None):
         caps = self.capabilities()
         if not caps["send"]:
-            raise HubError("unsupported", "此 Agent 的当前安装版本尚无已核实的发送接口")
+            code, reason = self.send_problem()
+            raise HubError(code, reason)
         if session_id:
             if self.key == "hermes":
                 if not isinstance(session_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,159}", session_id):
@@ -125,6 +152,12 @@ class Agent:
                     command += ["--no-restore-cwd"]
         else:
             raise HubError("unsupported", "尚未支持这个 Agent")
+        if model is not None and model != "":
+            if not native.valid_model_id(model):
+                raise HubError("invalid_model", "原生模型标识无效")
+            if not self.supports_model(resume=bool(session_id)):
+                raise HubError("unsupported_model", "当前 CLI 未声明 --model，不能覆盖原生模型选择")
+            command += ["--model", model]
         if self.runtime:
             from .remote_execution import supervised
             return supervised(self.runtime, self.remote_python, command, cwd, job_token)
@@ -153,6 +186,8 @@ def resolve_command(value, key):
 class Registry:
     def __init__(self, settings, probe=True, include_runtimes=True):
         self.settings = settings
+        self.probing_enabled = probe
+        self._model_cache = {}
         self.items = {}
         self.runtimes = {}
         self.remote_targets = {}
@@ -165,17 +200,7 @@ class Registry:
                 value = str(p) if p.is_file() else None
             agent = Agent(key, resolve_command(value, key))
             if probe and agent.command and key in ("codex", "claude", "hermes"):
-                try:
-                    args = ["exec", "--help"] if key == "codex" else (["chat", "--help"] if key == "hermes" else ["--help"])
-                    result = subprocess.run(agent.command + args, capture_output=True, text=True,
-                                            encoding="utf-8", errors="replace", timeout=12, shell=False,
-                                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                    if result.returncode == 0:
-                        agent.help_text = result.stdout[:100000]
-                    else:
-                        agent.problem = "CLI 帮助探测失败；发送已禁用"
-                except (OSError, subprocess.TimeoutExpired):
-                    agent.problem = "CLI 无法启动或帮助探测超时；发送已禁用"
+                self.probe_agent(agent)
                 try:
                     version = subprocess.run(agent.command + ["--version"], capture_output=True,
                                              text=True, encoding="utf-8", errors="replace", timeout=8,
@@ -188,11 +213,47 @@ class Registry:
         if probe and include_runtimes:
             self.discover_remote()
 
+    def probe_agent(self, agent):
+        target = agent.runtime.id + "/" + agent.key if agent.runtime else agent.key
+        self._model_cache.pop(target, None)
+        agent.help_text = ""
+        agent.resume_help_text = ""
+        agent.problem = ""
+        args = ["exec", "--help"] if agent.key == "codex" else (["chat", "--help"] if agent.key == "hermes" else ["--help"])
+        def run(arguments):
+            command = agent.command + arguments
+            if agent.runtime:
+                from .remote_execution import probe_command
+                command = probe_command(agent.runtime, agent.remote_python, command)
+            return subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", timeout=15, shell=False,
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        try:
+            result = run(args)
+            if result.returncode:
+                hint = ((result.stdout or "") + (result.stderr or "")).lower()
+                if "permission" in hint or "install.lock" in hint or "access is denied" in hint:
+                    agent.problem = "CLI 帮助探测被权限或安装锁阻止，请在原环境检查安装状态"
+                elif "bwrap" in hint or "namespace" in hint:
+                    agent.problem = "CLI 所在环境的沙箱启动失败，请修复该环境的沙箱配置"
+                else:
+                    agent.problem = "CLI 帮助探测失败（退出码 %s），请在原环境检查安装或依赖" % result.returncode
+                return
+            agent.help_text = ((result.stdout or "") + "\n" + (result.stderr or ""))[:100000]
+            if agent.key == "codex" and "resume" in agent.help_text:
+                resume = run(["exec", "resume", "--help"])
+                if resume.returncode == 0:
+                    agent.resume_help_text = ((resume.stdout or "") + "\n" + (resume.stderr or ""))[:100000]
+            if not agent.capabilities()["send"]:
+                agent.problem = NAMES[agent.key] + " 的帮助输出未声明所需的非交互发送参数"
+        except (OSError, subprocess.TimeoutExpired):
+            agent.problem = "CLI 无法启动或帮助探测超时，请检查原环境后重新检测"
+
     def discover_remote(self):
         try:
             from .runtimes import discover_runtimes
             runtimes = discover_runtimes()
-        except (ImportError, OSError, ValueError, RuntimeError) as exc:
+        except (ImportError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             self.runtime_errors.append(str(exc)[:300])
             return
         for runtime in runtimes:
@@ -208,7 +269,7 @@ class Registry:
             self.runtimes[runtime.id] = runtime
             try:
                 info = runtime.probe()
-            except (OSError, ValueError, RuntimeError) as exc:
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 self.runtime_errors.append(runtime.label + ": " + str(exc)[:300])
                 continue
             for key in NAMES:
@@ -222,23 +283,33 @@ class Registry:
                 if executable and not agent.remote_python:
                     agent.problem = "已检测到 CLI，但此环境缺少 Python 3；发送与历史读取暂不可用"
                 if agent.command and agent.remote_python and key in ("codex", "claude", "hermes"):
-                    try:
-                        from .remote_execution import probe_command
-                        args = ["exec", "--help"] if key == "codex" else (["chat", "--help"] if key == "hermes" else ["--help"])
-                        result = subprocess.run(probe_command(runtime, agent.remote_python, agent.command + args), capture_output=True,
-                                                text=True, encoding="utf-8", errors="replace", timeout=15,
-                                                shell=False, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-                        if result.returncode == 0:
-                            agent.help_text = result.stdout[:100000]
-                        else:
-                            agent.problem = "此环境中的 CLI 帮助探测失败"
-                    except (OSError, subprocess.TimeoutExpired):
-                        agent.problem = "此环境中的 CLI 无法启动或探测超时"
+                    self.probe_agent(agent)
                 self.items[target] = agent
                 root = (info.get("roots") or {}).get(key)
                 if root:
                     self.remote_targets[target] = {"runtime": runtime, "agent": key, "root": root,
                                                     "python": info.get("python")}
+
+    def models(self, key):
+        if key in self._model_cache:
+            return self._model_cache[key]
+        agent = self.get(key)
+        result = {"items": [], "current": "", "source": ""}
+        if not self.probing_enabled or not agent.command or not agent.supports_model():
+            return result
+        if agent.key != "codex":
+            return {"items": [], "current": None, "source": "unsupported"}
+        try:
+            if agent.runtime:
+                spec = self.remote_targets.get(key) or {}
+                response = agent.runtime.request({"op": "models", "agent": agent.key, "root": spec.get("root", "")})
+                result = native.project_remote_models(response)
+            else:
+                result = native.read_models(agent.key)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, HubError):
+            return result
+        self._model_cache[key] = result
+        return result
 
     def get(self, key):
         if key not in self.items:
@@ -250,5 +321,6 @@ class Registry:
                  "runtime_id": a.runtime.id if a.runtime else "local",
                  "runtime_label": a.runtime.label if a.runtime else "本机",
                  "executable": a.command[0] if a.command else None, "capabilities": a.capabilities(),
-                 "problem": a.problem, "version": a.version, "history_allowed": self.settings.granted(key)}
+                 "problem": a.problem or (a.send_problem()[1] if not a.capabilities()["send"] else ""),
+                 "version": a.version, "history_allowed": self.settings.granted(key)}
                 for key, a in self.items.items()]

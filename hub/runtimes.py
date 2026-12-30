@@ -180,9 +180,9 @@ class Runtime:
         if not isinstance(payload, dict):
             raise ValueError("远端请求必须是 JSON 对象")
         op = payload.get("op")
-        if op not in ("sessions", "read", "workspace"):
+        if op not in ("sessions", "read", "workspace", "models", "metadata_paths"):
             raise ValueError("远端操作不受支持")
-        if op in ("sessions", "read"):
+        if op in ("sessions", "read", "models", "metadata_paths"):
             if payload.get("agent") not in ("codex", "claude", "hermes"):
                 raise ValueError("远端历史 Agent 不受支持")
             root = payload.get("root")
@@ -224,6 +224,14 @@ class Runtime:
         if op == "workspace":
             if not isinstance(result.get("path"), str) or not _ABS_REMOTE_PATH.fullmatch(result["path"]):
                 raise RuntimeError("远端 worker 返回的工作目录无效")
+            return result
+        if op == "models":
+            if not isinstance(result.get("items"), list) or (result.get("current") is not None and not isinstance(result.get("current"), str)):
+                raise RuntimeError("远端 worker 返回的原生模型列表无效")
+            return result
+        if op == "metadata_paths":
+            if not isinstance(result.get("paths"), list) or any(not isinstance(p, str) or not _ABS_REMOTE_PATH.fullmatch(p) for p in result["paths"]):
+                raise RuntimeError("远端 worker 返回的原生元数据路径无效")
             return result
         if not {"items", "total", "offset", "limit"}.issubset(result):
             raise RuntimeError("远端 worker 缺少分页结果")

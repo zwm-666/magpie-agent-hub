@@ -122,7 +122,7 @@ class HistoryTests(Fixture):
         self.grant()
         rows = self.hub.history.sessions("codex")["items"]
         self.assertEqual(rows[0]["session_id"], SID)
-        self.assertEqual(rows[0]["title"], "你好")
+        self.assertEqual(rows[0]["title"], SID)
         result = self.hub.history.read("codex:" + SID)
         self.assertEqual([x["text"] for x in result["items"]], ["你好", "世界"])
         self.assertNotIn("PRIVATE", json.dumps(result))

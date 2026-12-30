@@ -70,8 +70,9 @@ class RuntimeShapeTests(unittest.TestCase):
 class WorkerJsonTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
         self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name) / "sessions"
+        self.root.mkdir()
 
     def write_jsonl(self, rows):
         path = self.root / "one.jsonl"
@@ -99,8 +100,8 @@ class WorkerJsonTests(unittest.TestCase):
         self.assertNotIn("PRIVATE", json.dumps(read))
 
     def test_path_and_symlink_restrictions(self):
-        outside = self.root.parent / "outside.jsonl"
-        outside.write_text("{}\n", encoding="utf-8")
+        outside = Path(self.temp.name) / "outside.jsonl"
+        outside.write_text('{"type":"session_meta","payload":{"id":"outside"}}\n', encoding="utf-8")
         link = self.root / "link.jsonl"
         try:
             link.symlink_to(outside)

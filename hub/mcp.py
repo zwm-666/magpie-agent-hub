@@ -1,6 +1,8 @@
 import json
 import sys
 
+from . import __version__
+
 from .settings import HubError
 
 
@@ -17,7 +19,7 @@ TOOLS = [
     ("sessions_list", "列出已由本地用户授权的会话，不自动扩大权限", schema(dict(PAGE, agent=STRING), ("agent",))),
     ("session_read", "读取授权会话的公开消息；不返回私有推理或工具载荷", schema(dict(PAGE, session=STRING), ("session",))),
     ("message_send", "经选定环境的原生CLI发送明确请求；agent使用agents_list返回的完整目标ID，工作目录需对应环境的预先授权",
-     schema({"agent": STRING, "message": STRING, "workspace": STRING, "session_id": STRING},
+     schema({"agent": STRING, "message": STRING, "workspace": STRING, "session_id": STRING, "model": STRING},
             ("agent", "message", "workspace"))),
     ("job_poll", "读取本次任务的公开回复增量与状态",
      schema({"job_id": STRING, "after": {"type": "integer", "minimum": 0}}, ("job_id",))),
@@ -44,7 +46,7 @@ def serve(hub, instream=None, outstream=None):
                 requested = params.get("protocolVersion")
                 version = requested if requested in ("2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25") else "2024-11-05"
                 result = {"protocolVersion": version, "capabilities": {"tools": {}},
-                          "serverInfo": {"name": "magpie-agent-hub", "version": "0.1.0"}}
+                          "serverInfo": {"name": "magpie-agent-hub", "version": __version__}}
                 initialized = True
             elif method == "ping":
                 result = {}

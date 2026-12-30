@@ -1,6 +1,8 @@
 import hmac
 import json
+import os
 import secrets
+import socket
 import threading
 from http import HTTPStatus
 from http.cookies import SimpleCookie
@@ -13,6 +15,12 @@ from .settings import HubError
 
 class LocalServer(ThreadingHTTPServer):
     daemon_threads = True
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     def __init__(self, hub, port=0):
         super().__init__(("127.0.0.1", port), Handler)
@@ -37,7 +45,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
-        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+        self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
         self.send_header("Connection", "close")
         if cookie:
             self.send_header("Set-Cookie", "hub=" + self.server.token + "; HttpOnly; SameSite=Strict; Path=/")
@@ -103,6 +111,8 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(args, dict):
                 raise HubError("invalid_arguments", "参数必须是 JSON 对象")
             hub = self.server.hub
+            if self.path == "/api/refresh":
+                return self.reply(200, hub.refresh())
             if self.path == "/api/grant":
                 agent = args.get("agent")
                 hub.registry.get(agent)
@@ -127,9 +137,36 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(500, {"error": "本地文件或进程访问失败，请检查权限"})
 
 
+def make_server(hub, port=0):
+    """Reuse a local port so browser theme preferences survive panel restarts."""
+    state = hub.settings.path.parent / "web-port.json"
+    remembered = 0
+    if not port:
+        try:
+            if not state.is_symlink() and state.stat().st_size <= 1024:
+                value = json.loads(state.read_text(encoding="utf-8")).get("port")
+                if type(value) is int and 1024 <= value <= 65535:
+                    remembered = value
+        except (OSError, ValueError, AttributeError):
+            pass
+    try:
+        server = LocalServer(hub, port or remembered)
+    except OSError:
+        if port or not remembered:
+            raise
+        server = LocalServer(hub, 0)
+    try:
+        state.parent.mkdir(parents=True, exist_ok=True)
+        if not state.is_symlink():
+            state.write_text(json.dumps({"port": server.server_port}), encoding="utf-8")
+    except OSError:
+        pass
+    return server
+
+
 def serve(hub, port=0, open_browser=True, ready=None):
     import webbrowser
-    server = LocalServer(hub, port)
+    server = make_server(hub, port)
     url = server.origin + "/bootstrap?token=" + server.token
     if ready:
         Path(ready).write_text(json.dumps({"url": url, "pid": __import__("os").getpid()}, ensure_ascii=False), encoding="utf-8")

@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .agents import text_content
 from .settings import HubError, inside
+from . import native
 
 
 MAX_LINE = 2 * 1024 * 1024
@@ -70,6 +71,19 @@ class History:
         if not self.settings.granted(agent):
             raise HubError("history_denied", "尚未授权读取此 Agent 的本地历史，请先在面板确认授权")
 
+    def metadata_paths(self, agent):
+        """List fixed public title metadata paths without reading their contents."""
+        if agent not in self.roots:
+            raise HubError("unsupported_history", "该 Agent 暂未适配本地历史格式")
+        if agent in self.remote:
+            spec = self.remote[agent]
+            if spec["agent"] != "codex":
+                return []
+            result = self.remote_request(spec, {"op": "metadata_paths"})
+            paths = result.get("paths", []) if isinstance(result, dict) else []
+            return paths if isinstance(paths, list) else []
+        return native.metadata_paths(agent, self.roots[agent])
+
     def files(self, agent):
         root = self.roots[agent]
         if not root.is_dir():
@@ -102,41 +116,27 @@ class History:
         if agent == "hermes":
             return self.hermes_sessions(offset, limit)
         rows = []
+        index_titles = {}
+        if agent == "codex":
+            paths = self.metadata_paths(agent)
+            if paths:
+                index_titles = native.read_session_index(paths[0], agent)
         for key in list(self.index):
             if key.startswith(agent + ":"):
                 del self.index[key]
         for path in self.files(agent):
             try:
-                stamp = (path.stat().st_mtime_ns, path.stat().st_size)
-                cached = self.metadata.get(str(path))
+                info = path.stat()
+                stamp = (info.st_mtime_ns, info.st_size)
+                cached = self.metadata.get((agent, path))
                 if cached and cached[0] == stamp:
                     row = dict(cached[1])
-                    row["_path"] = path
-                    rows.append(row)
-                    continue
-                session_id, cwd, title = "", "", ""
-                # Only the first records are needed for identifiers and a short title.
-                for number, entry in enumerate(json_records(path)):
-                    if agent == "codex" and entry.get("type") == "session_meta":
-                        payload = entry.get("payload") or {}
-                        if not isinstance(payload, dict):
-                            continue
-                        session_id = str(payload.get("id") or "")
-                        cwd = str(payload.get("cwd") or "")
-                    if agent == "claude":
-                        session_id = str(entry.get("sessionId") or session_id)
-                        cwd = str(entry.get("cwd") or cwd)
-                    message = self.message(agent, entry)
-                    if message and message["role"] == "user" and not title:
-                        title = message["text"].replace("\n", " ")[:100]
-                    if (session_id and title) or number >= 79:
-                        break
-                if not session_id:
-                    continue
-                key = agent + ":" + session_id
-                row = {"id": key, "agent": agent, "session_id": session_id,
-                       "title": title or session_id, "cwd": cwd, "updated": path.stat().st_mtime}
-                self.metadata[str(path)] = (stamp, dict(row))
+                else:
+                    row = native.transcript_metadata(agent, json_records(path))
+                    if not row:
+                        continue
+                    row["updated"] = info.st_mtime
+                    self.metadata[(agent, path)] = (stamp, dict(row))
                 row["_path"] = path
                 rows.append(row)
             except OSError:
@@ -147,6 +147,10 @@ class History:
         rows.sort(key=lambda x: x["updated"], reverse=True)
         for row in rows:
             self.index[row["id"]] = row.pop("_path")
+            # Apply the separately mutable index only to this response.
+            if row["session_id"] in index_titles:
+                row["title"] = index_titles[row["session_id"]]
+                row["title_source"] = "session_index"
         return {"items": rows[offset:offset + limit], "total": len(rows), "offset": offset,
                 "limit": limit, "scan_limit": MAX_FILES}
 
@@ -207,16 +211,20 @@ class History:
             columns = {row[1] for row in db.execute("PRAGMA table_info(sessions)")}
             if not {"id", "started_at"} <= columns:
                 raise HubError("unsupported_history", "当前 Hermes sessions 表结构尚未支持")
-            title = "title" if "title" in columns else "id"
+            title = "title" if "title" in columns else "NULL"
             cwd = "cwd" if "cwd" in columns else "''"
             updated = "COALESCE(last_activity_at, started_at)" if "last_activity_at" in columns else "started_at"
             where = "WHERE " + self.hermes_visible(columns)
             total = db.execute("SELECT count(*) FROM sessions " + where).fetchone()[0]
             sql = "SELECT id," + title + "," + cwd + "," + updated + " FROM sessions " + where
             rows = db.execute(sql + " ORDER BY 4 DESC LIMIT ? OFFSET ?", (limit, offset)).fetchall()
-            return {"items": [{"id": "hermes:" + r[0], "agent": "hermes", "session_id": r[0],
-                               "title": (r[1] or r[0])[:100], "cwd": r[2] or "", "updated": r[3] or 0}
-                              for r in rows], "total": total, "offset": offset, "limit": limit}
+            items = []
+            for sid, raw_title, directory, timestamp in rows:
+                name = native.native_title({"title": raw_title}, "hermes")
+                items.append({"id": "hermes:" + sid, "agent": "hermes", "session_id": sid,
+                              "title": name or sid, "title_source": "hermes" if name else "session_id",
+                              "cwd": directory or "", "updated": timestamp or 0})
+            return {"items": items, "total": total, "offset": offset, "limit": limit}
 
     def remote_request(self, spec, payload):
         if not spec.get("python"):

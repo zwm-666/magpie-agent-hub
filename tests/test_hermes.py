@@ -1,8 +1,10 @@
 import hashlib
 import json
+import os
 import sqlite3
 import unittest
 
+from hub import remote_worker
 from hub.agents import Agent, public_events
 from hub.settings import HubError
 from test_hub import Fixture
@@ -55,6 +57,24 @@ class HermesTests(Fixture):
         self.assertEqual(result["items"][0]["text"], "公开回复")
         with self.assertRaises(HubError):
             self.hub.history.read("hermes:session-1' OR 1=1 --")
+
+    def test_blank_or_missing_native_title_keeps_the_complete_id(self):
+        path = self.make_db()
+        sid = "s" * 110
+        db = sqlite3.connect(str(path))
+        try:
+            db.execute("UPDATE sessions SET title='   ' WHERE id='session-1'")
+            db.execute("INSERT INTO sessions(id,started_at) VALUES(?,3)", (sid,))
+            db.commit()
+        finally:
+            db.close()
+        self.grant("hermes")
+        results = [self.hub.history.sessions("hermes")]
+        if os.name != "nt":
+            results.append(remote_worker.handle({"op": "sessions", "agent": "hermes", "root": str(path.parent)}))
+        for result in results:
+            titles = {row["session_id"]: (row["title"], row["title_source"]) for row in result["items"]}
+            self.assertEqual(titles, {sid: (sid, "session_id"), "session-1": ("session-1", "session_id")})
 
     def test_stream_json_public_events_and_failure(self):
         self.assertEqual(public_events("hermes", {"type": "tool_result", "output": "PRIVATE"}), [])
