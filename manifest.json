@@ -1,0 +1,11 @@
+{
+  "name": "magpie-agent-hub",
+  "version": "0.1.0",
+  "description": "Local Agent conversation panel and MCP adapter",
+  "type": "local-mcp-adapter",
+  "transport": "stdio",
+  "entrypoint": "run.py",
+  "python": ">=3.9",
+  "modelGateway": false,
+  "note": "Project metadata, not a claimed Magpie UI plugin manifest. Register through magpie library mcp."
+}

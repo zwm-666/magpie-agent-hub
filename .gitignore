@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+.runtime/
+dist/
+*.zip
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+*.log
+settings.json
+auth.json
+*.db
+*.sqlite*
+*.jsonl
+# Local development handoff records, not public project documentation.
+待办.md
+对接.md
