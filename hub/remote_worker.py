@@ -94,7 +94,18 @@ def native_model_items(value, id_key, name_key):
         name = item.get(name_key)
         if not isinstance(name, str) or not name.strip():
             name = model_id
-        result.append({"id": model_id, "name": name[:200]})
+        projected = {"id": model_id, "name": name[:200]}
+        levels = item.get("supported_reasoning_levels" if id_key == "slug" else "efforts")
+        if isinstance(levels, list):
+            efforts = [v.get("effort") if isinstance(v, dict) else v for v in levels[:16]]
+            allowed = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+            efforts = list(dict.fromkeys(v for v in efforts if v in allowed))
+            if efforts:
+                projected["efforts"] = efforts
+                default = item.get("default_reasoning_level" if id_key == "slug" else "default_effort")
+                if default in efforts:
+                    projected["default_effort"] = default
+        result.append(projected)
         seen.add(model_id)
         if len(result) >= MAX_MODELS:
             break
@@ -354,12 +365,17 @@ def files(root, suffix):
 def transcript_metadata(agent, records):
     """Use the latest explicit title in the bounded transcript prefix."""
     session_id, cwd, title = "", "", None
+    context = {}
     for entry in islice(records, 1000):
         if agent == "codex" and entry.get("type") == "session_meta":
             payload = entry.get("payload")
             if isinstance(payload, dict):
                 session_id = str(payload.get("id") or session_id)
                 cwd = str(payload.get("cwd") or cwd)
+        elif agent == "codex" and entry.get("type") == "turn_context":
+            payload = entry.get("payload")
+            if isinstance(payload, dict):
+                context = {k: native_valid_id(payload.get(k)) for k in ("model", "effort")}
         elif agent == "claude":
             session_id = str(entry.get("sessionId") or session_id)
             cwd = str(entry.get("cwd") or cwd)
@@ -368,7 +384,7 @@ def transcript_metadata(agent, records):
         return None
     return {"id": agent + ":" + session_id, "agent": agent, "session_id": session_id,
             "title": title or session_id, "title_source": "session_jsonl" if title else "session_id",
-            "cwd": cwd}
+            "cwd": cwd, **context}
 
 
 def session_rows(agent, root):

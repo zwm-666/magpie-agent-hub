@@ -1,4 +1,4 @@
-"""Local WSL and Docker runtime discovery and remote read-only helpers."""
+"""Local WSL and Docker runtime discovery and isolated Python workers."""
 
 import base64
 import json
@@ -180,9 +180,9 @@ class Runtime:
         if not isinstance(payload, dict):
             raise ValueError("远端请求必须是 JSON 对象")
         op = payload.get("op")
-        if op not in ("sessions", "read", "workspace", "models", "metadata_paths"):
+        if op not in ("sessions", "read", "workspace", "models", "metadata_paths", "native_metadata"):
             raise ValueError("远端操作不受支持")
-        if op in ("sessions", "read", "models", "metadata_paths"):
+        if op in ("sessions", "read", "models", "metadata_paths", "native_metadata"):
             if payload.get("agent") not in ("codex", "claude", "hermes"):
                 raise ValueError("远端历史 Agent 不受支持")
             root = payload.get("root")
@@ -199,8 +199,18 @@ class Runtime:
         if not python:
             raise RuntimeError("此运行环境缺少 python3，无法读取远端数据")
         try:
-            from . import remote_worker
-            source = Path(remote_worker.__file__).read_text(encoding="utf-8")
+            if op == "native_metadata":
+                from . import codex_metadata as worker
+                executable = info["executables"].get("codex")
+                command = [executable] if executable else []
+                if executable and executable.endswith((".js", ".mjs")):
+                    command = [info["node"], executable] if info.get("node") else []
+                if (payload["agent"] != "codex" or payload["root"] != info["roots"].get("codex")
+                        or not command or command != payload.get("command")):
+                    return {"code": "native_domain"}
+            else:
+                from . import remote_worker as worker
+            source = Path(worker.__file__).read_text(encoding="utf-8")
         except (OSError, ImportError) as exc:
             raise RuntimeError("远端 worker 不可用") from exc
         packed = base64.b64encode(zlib.compress(source.encode("utf-8"), 9)).decode("ascii")
@@ -208,9 +218,14 @@ class Runtime:
         if len(bootstrap.encode("ascii")) >= 15 * 1024:
             raise RuntimeError("远端 worker bootstrap 超过命令行限制")
         data = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        code, stdout, stderr = _run(self.wrap([python, "-c", bootstrap], interactive=True), input_data=data,
+        if op == "native_metadata" and len(data) > 2 * 1024 * 1024:
+            raise ValueError("原生元数据请求过大")
+        command = [python, "-I"] if op == "native_metadata" else [python]
+        code, stdout, stderr = _run(self.wrap(command + ["-c", bootstrap], interactive=True), input_data=data,
                                     timeout=_WORKER_TIMEOUT, max_output=_MAX_WORKER_OUTPUT)
         if code != 0:
+            if op == "native_metadata":
+                raise RuntimeError("远端原生元数据操作未确认")
             detail = _decode(stderr).strip()[:500]
             raise RuntimeError(detail or "远端 worker 执行失败")
         try:
@@ -219,6 +234,8 @@ class Runtime:
             raise RuntimeError("远端 worker 返回了无效 JSON") from exc
         if not isinstance(result, dict):
             raise RuntimeError("远端 worker 返回格式无效")
+        if op == "native_metadata":
+            return result
         if result.get("error"):
             raise RuntimeError(str(result["error"])[:500])
         if op == "workspace":

@@ -18,14 +18,27 @@ info=os.lstat(base)
 if not stat.S_ISDIR(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode&0o077: raise SystemExit(2)
 record=os.path.join(base,token+".json"); cancel=os.path.join(base,token+".cancel"); done=os.path.join(base,token+".done")
 child=None
+image_dir=None
 def stop(*unused):
     if child is not None and child.returncode is None:
         try: os.killpg(child.pid,signal.SIGKILL)
         except ProcessLookupError: pass
 signal.signal(signal.SIGTERM,stop); signal.signal(signal.SIGINT,stop); signal.signal(signal.SIGHUP,stop)
 try:
-    prompt=sys.stdin.buffer.read(1048577)
-    if len(prompt)>1048576 or os.path.exists(cancel): raise SystemExit(130)
+    attached=sys.argv[3:]==["images"]
+    limit=10485760 if attached else 1048576
+    prompt=sys.stdin.buffer.read(limit+1)
+    if len(prompt)>limit or os.path.exists(cancel): raise SystemExit(130)
+    if attached:
+        import base64
+        text,images=json.loads(prompt)
+        prompt=text.encode('utf-8')
+        image_dir=tempfile.TemporaryDirectory(dir=base)
+        for index,(suffix,data) in enumerate(images):
+            if suffix not in ('.jpg','.jpeg','.webp','.png'): raise SystemExit(2)
+            path=os.path.join(image_dir.name,str(index)+suffix)
+            with open(path,'xb') as stream: stream.write(base64.b64decode(data,validate=True))
+            argv.append('--image='+path)
     env=dict(os.environ); env["PATH"]=os.path.dirname(argv[0])+os.pathsep+env.get("PATH","")
     child=subprocess.Popen(argv,stdin=subprocess.PIPE,start_new_session=True,env=env)
     birth=open("/proc/%d/stat"%child.pid).read().rsplit(")",1)[1].split()[19]
@@ -57,6 +70,7 @@ finally:
             if not alive: break
             if time.monotonic()>deadline: confirmed=False; break
             time.sleep(.03)
+    if image_dir: image_dir.cleanup()
     fd=os.open(done+".tmp",os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
     with os.fdopen(fd,"w") as f: json.dump({"confirmed":confirmed},f)
     os.replace(done+".tmp",done)
@@ -118,10 +132,10 @@ except OSError: pass
 '''
 
 
-def supervised(runtime, python, command, cwd, token):
+def supervised(runtime, python, command, cwd, token, images=False):
     if not python or not re.fullmatch(r"[0-9a-f]{32}", token):
         raise HubError("remote_python_missing", "此环境需要 Python 3，才能保证远端取消不会遗留 Agent 进程")
-    return runtime.wrap([python, "-c", RUNNER, json.dumps(command, ensure_ascii=True), token],
+    return runtime.wrap([python, "-c", RUNNER, json.dumps(command, ensure_ascii=True), token] + (["images"] if images else []),
                         interactive=True, cwd=cwd)
 
 

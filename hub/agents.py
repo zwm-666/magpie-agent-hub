@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import native
+from .codex_metadata import WRITER_CODE, WRITER_HINT, writer_conflict
 from .settings import HubError
 
 
@@ -42,10 +43,16 @@ def public_events(agent, value):
             if (item.get("type") == "agent_message" and item.get("phase") not in ("analysis", "summary")
                     and item.get("channel") not in ("analysis", "summary")):
                 result.append({"type": "message", "text": item.get("text", "")})
-        if kind in ("error", "turn.failed"):
-            error = value.get("error") or {}
-            result.append({"type": "error", "text": value.get("message") or
-                           (error.get("message") if isinstance(error, dict) else str(error)) or "Agent 请求失败"})
+        if (kind in ("error", "turn.failed") or value.get("method") == "error" or
+                (kind is None and "id" in value and "error" in value)):
+            detail = value.get("params") if value.get("method") == "error" else value
+            detail = detail if isinstance(detail, dict) else {}
+            error = detail.get("error") or {}
+            if writer_conflict(detail):
+                result.append({"type": "error", "code": WRITER_CODE, "text": WRITER_HINT})
+            else:
+                result.append({"type": "error", "text": detail.get("message") or
+                               (error.get("message") if isinstance(error, dict) else str(error)) or "Agent 请求失败"})
     elif agent == "claude":
         if value.get("session_id") and kind in ("system", "result"):
             result.append({"type": "session", "session_id": value["session_id"]})
@@ -91,6 +98,10 @@ class Agent:
             help_text = self.resume_help_text
         return has_option(help_text, "--model")
 
+    def supports_option(self, option, resume=False):
+        help_text = self.resume_help_text if resume else self.help_text
+        return self.key == "codex" and has_option(help_text or "", option)
+
     def capabilities(self):
         if not self.command:
             return {"send": False, "resume": False, "stream": False}
@@ -121,7 +132,7 @@ class Agent:
             return "unsupported", name + " 目前只支持安装检测，尚无聊天适配器。请选择已接入的 Agent。"
         return "probe_failed", name + " 的帮助输出未确认所需发送参数，请重新检测；仍失败时在原环境检查 CLI --help。"
 
-    def argv(self, session_id=None, cwd=None, job_token=None, model=None):
+    def argv(self, session_id=None, cwd=None, job_token=None, model=None, effort=None, images=False):
         caps = self.capabilities()
         if not caps["send"]:
             code, reason = self.send_problem()
@@ -158,9 +169,15 @@ class Agent:
             if not self.supports_model(resume=bool(session_id)):
                 raise HubError("unsupported_model", "当前 CLI 未声明 --model，不能覆盖原生模型选择")
             command += ["--model", model]
+        if effort:
+            if not self.supports_option("--effort", bool(session_id)):
+                raise HubError("unsupported_effort", "此命令不支持选择推理强度")
+            command += ["--effort", effort]
+        if images and not self.supports_option("--image", bool(session_id)):
+            raise HubError("unsupported_image", "此命令不支持图片附件")
         if self.runtime:
             from .remote_execution import supervised
-            return supervised(self.runtime, self.remote_python, command, cwd, job_token)
+            return supervised(self.runtime, self.remote_python, command, cwd, job_token, images=images)
         return command
 
 
@@ -318,6 +335,9 @@ class Registry:
 
     def describe(self):
         return [{"id": key, "agent": a.key, "name": NAMES[a.key], "installed": bool(a.command),
+                 "options": {mode: [opt for opt in ("--image", "--effort", "--model")
+                                    if a.supports_option(opt, mode == "resume")]
+                             for mode in ("send", "resume")},
                  "runtime_id": a.runtime.id if a.runtime else "local",
                  "runtime_label": a.runtime.label if a.runtime else "本机",
                  "executable": a.command[0] if a.command else None, "capabilities": a.capabilities(),

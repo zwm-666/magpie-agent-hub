@@ -1,3 +1,5 @@
+import base64
+import tempfile
 import json
 import os
 import re
@@ -11,6 +13,8 @@ from collections import deque
 from pathlib import Path
 
 from .agents import public_events
+from .attachments import prepare
+from .codex_metadata import WRITER_CODE, WRITER_HINT, writer_conflict
 from .settings import HubError
 
 
@@ -27,6 +31,7 @@ class Job:
         self.parser_agent = parser_agent or agent
         self.session_id = session_id
         self.argv, self.prompt, self.cwd = argv, prompt, cwd
+        self.images = []
         self.timeout = timeout
         self.events = deque(maxlen=2000)
         self.sequence = 0
@@ -39,6 +44,8 @@ class Job:
         self.cancelled = threading.Event()
         self.finished = threading.Event()
         self.stderr = ""
+        self.stderr_conflict = False
+        self.error_code = None
         self.exit_code = None
         self.on_finished = self.finished.set
         self.cancel_hook = cancel_hook
@@ -48,6 +55,10 @@ class Job:
 
     def emit(self, event):
         with self.lock:
+            if event.get("code") == WRITER_CODE:
+                if self.error_code == WRITER_CODE:
+                    return
+                self.error_code = WRITER_CODE
             self.sequence += 1
             event = dict(event, seq=self.sequence)
             if isinstance(event.get("text"), str) and len(event["text"]) > 64000:
@@ -66,6 +77,7 @@ class Job:
         with self.lock:
             return {"id": self.id, "agent": self.agent, "session_id": self.session_id,
                     "status": self.status, "exit_code": self.exit_code,
+                    "error_code": self.error_code,
                     "events": [x for x in self.events if x["seq"] > after],
                     "cursor": self.sequence,
                     "truncated_before": self.events[0]["seq"] if self.events else 0}
@@ -122,6 +134,8 @@ class Job:
                 break
             with self.lock:
                 self.stderr = (self.stderr + data.decode("utf-8", errors="replace"))[-16000:]
+                if self.parser_agent == "codex" and writer_conflict(self.stderr):
+                    self.stderr_conflict = True
 
     def _watch(self):
         start = time.monotonic()
@@ -137,10 +151,18 @@ class Job:
     def run(self):
         error_seen = False
         stderr_thread = None
+        image_dir = None
         try:
             with self.lock:
                 if self.cancelled.is_set():
                     return
+                if self.images:
+                    image_dir = tempfile.TemporaryDirectory(prefix="magpie-images-")
+                    for index, (suffix, content) in enumerate(self.images):
+                        path = Path(image_dir.name) / (str(index) + suffix)
+                        path.write_bytes(base64.b64decode(content))
+                        self.argv.append("--image=" + str(path))
+                    self.images = []
                 self.status = "running"
                 self.process = subprocess.Popen(self.argv, shell=False, cwd=self.cwd,
                                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -170,15 +192,22 @@ class Job:
                     continue
                 for event in public_events(self.parser_agent, value):
                     if event["type"] == "session":
+                        if self.session_id and event["session_id"] != self.session_id:
+                            continue
                         self.session_id = event["session_id"]
                     if event["type"] == "error":
                         error_seen = True
                     self.emit(event)
             self.exit_code = self.process.wait(timeout=10)
             stderr_thread.join(timeout=3)
-            if self.exit_code and not self.cancelled.is_set():
+            if self.stderr_conflict and not self.cancelled.is_set():
                 error_seen = True
-                self.emit({"type": "error", "text": self.stderr or "Agent 非零退出；请在原生终端检查登录和审批状态"})
+                self.emit({"type": "error", "code": WRITER_CODE, "text": WRITER_HINT})
+            elif self.exit_code and not self.cancelled.is_set() and self.error_code != WRITER_CODE:
+                error_seen = True
+                # Codex stderr can mix unrelated plugin diagnostics into the failure.
+                detail = self.stderr if self.parser_agent != "codex" else ""
+                self.emit({"type": "error", "text": detail or "Agent 非零退出；请在原生终端检查登录和审批状态"})
         except (OSError, subprocess.SubprocessError, HubError) as exc:
             error_seen = True
             self.emit({"type": "error", "text": str(exc)})
@@ -209,6 +238,13 @@ class Job:
                 except subprocess.TimeoutExpired:
                     self.process.kill()
                     self.process.wait(timeout=5)
+            self.images = []
+            if image_dir:
+                try:
+                    image_dir.cleanup()
+                except OSError:
+                    error_seen = True
+                    self.emit({"type": "error", "text": "清理临时图片失败，请检查本机临时目录"})
             with self.cancel_lock:
                 if self.cleanup_hook and not self.cancel_problem:
                     try:
@@ -228,10 +264,12 @@ class Jobs:
         self.registry, self.settings, self.history = registry, settings, history
         self.items = {}
         self.busy = set()
+        self.metadata_writes = set()
         self.owned_sessions = set()
         self.lock = threading.RLock()
 
-    def start(self, agent, prompt, workspace, session_id=None, model=None):
+    def start(self, agent, prompt, workspace, session_id=None, model=None, effort=None, attachments=None):
+        prompt, images = prepare(prompt, [] if attachments is None else attachments)
         if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 100000 or "\x00" in prompt:
             raise HubError("invalid_prompt", "消息不能为空、包含空字符或超过 100000 字符")
         with self.lock:
@@ -242,6 +280,10 @@ class Jobs:
                 raise HubError("invalid_model", "模型选择必须是原生模型标识")
             if model and model not in {item["id"] for item in registry.models(agent)["items"]}:
                 raise HubError("invalid_model", "该模型不在此目标的原生模型列表中，请重新检测后选择")
+        if effort is not None:
+            if not model or not isinstance(effort, str) or not any(
+                    row['id'] == model and effort in row.get('efforts', []) for row in registry.models(agent)['items']):
+                raise HubError('invalid_effort', '请为所选模型选择支持的推理强度')
         runtime_id = adapter.runtime.id if adapter.runtime else "local"
         cwd = self.settings.workspace(workspace, runtime_id)
         if adapter.runtime:
@@ -253,11 +295,15 @@ class Jobs:
             # Resuming reads an existing conversation, so a history grant is also required.
             history.require(agent)
         token = secrets.token_hex(16)
-        argv = adapter.argv(session_id, cwd=cwd, job_token=token, model=model)
+        argv = adapter.argv(session_id, cwd=cwd, job_token=token, model=model, effort=effort, images=bool(images))
+        if adapter.runtime and images:
+            prompt = json.dumps([prompt, images], ensure_ascii=False)
         key = (agent, session_id) if session_id else None
         with self.lock:
             if registry is not self.registry:
                 raise HubError("busy", "准备发送时运行环境已重新检测，请确认目标后重试")
+            if agent in self.metadata_writes:
+                raise HubError("busy", "正在更新原生名称，请稍后再发送")
             active = [j for j in self.items.values() if not j.finished.is_set()]
             if len(active) >= 4:
                 raise HubError("busy", "最多同时运行 4 个本地 Agent 进程")
@@ -276,6 +322,8 @@ class Jobs:
                 cleanup_hook = lambda: cleanup_remote(adapter.runtime, adapter.remote_python, token)
             job = Job(agent, argv, prompt, os.getcwd() if adapter.runtime else cwd,
                       session_id, parser_agent=adapter.key, cancel_hook=cancel_hook, cleanup_hook=cleanup_hook)
+            if not adapter.runtime:
+                job.images = images
             self.items[job.id] = job
             if key:
                 self.busy.add(key)
@@ -285,7 +333,7 @@ class Jobs:
 
     def _release(self, key, job):
         with self.lock:
-            if job.session_id and not key:
+            if job.session_id and not key and job.error_code != WRITER_CODE:
                 self.owned_sessions.add((job.agent, job.session_id))
             job.finished.set()
             self.busy.discard(key)

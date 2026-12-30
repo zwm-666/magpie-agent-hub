@@ -105,7 +105,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(415, {"error": "json_required"})
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if size <= 0 or size > 1024 * 1024:
+            if size <= 0 or size > (10 if self.path == "/api/call" else 1) * 1024 * 1024:
                 return self.reply(413, {"error": "invalid_body_size"})
             args = json.loads(self.rfile.read(size))
             if not isinstance(args, dict):
@@ -122,6 +122,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, hub.status())
             if self.path == "/api/workspace":
                 return self.reply(200, {"workspace": hub.add_workspace(args.get("path", ""), args.get("runtime_id", "local"))})
+            if self.path == "/api/native-metadata":
+                return self.reply(200, hub.native_metadata(args))
             if self.path == "/api/call":
                 return self.reply(200, hub.call(args.get("name"), args.get("arguments") or {}))
             if self.path == "/api/shutdown":

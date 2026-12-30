@@ -1,5 +1,102 @@
 <!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Magpie · Agent Hub</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
-<body><div class="shell"><button id="expand-sidebar" class="sidebar-toggle expand-sidebar" type="button" aria-label="展开侧栏" aria-controls="sidebar" title="展开侧栏">›</button><aside id="sidebar"><button id="collapse-sidebar" class="sidebar-toggle subtle" type="button" aria-label="收起侧栏" aria-expanded="true" title="收起侧栏">‹ 收起</button><a class="brand" href="/">M<span>MAGPIE <small>Agent Hub</small></span></a><div class="local"><i></i> 本机直连 · 不新增模型中转</div><label class="runtime-label" for="runtime">运行环境</label><select id="runtime"><option value="local">本机</option></select><div class="agent-heading"><h2>你的 AGENTS</h2><button id="agent-settings-toggle" aria-controls="agent-settings" aria-expanded="false" class="subtle" type="button">显示设置</button></div><div id="agent-settings" class="agent-settings" hidden><p>按完整目标 ID 单独控制列表显示；不会卸载 Agent 或修改 Magpie 分配。隐藏当前目标会退出其会话视图。</p><div id="agent-visibility" class="agent-visibility"></div></div><div id="agents"></div><button id="toggle-history" aria-controls="history" aria-expanded="false" class="subtle">会话与读取权限</button><div class="appearance"><h2>外观</h2><label for="theme">主题</label><select id="theme" aria-label="选择主题"><option value="system">跟随系统</option><option value="meadow">薄荷草地</option><option value="dusk">暮色紫藤</option><option value="peach">暖杏纸张</option><option value="ocean">深海蓝</option></select><div class="background-actions"><label class="file-button" for="background-file">选择本地背景<input id="background-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" aria-describedby="background-status"></label><button id="clear-background" class="subtle" type="button">清除背景</button></div><span id="background-status" class="appearance-note" role="status">背景仅保存在此浏览器</span></div><div class="side-note">模型、账户和工具权限沿用各 Agent 的原生设置。面板不会替你改配置。</div><button id="refresh" class="subtle">刷新状态</button></aside>
-<section class="sessions" id="history"><div class="section-head"><h2>会话</h2><button id="new" title="新建对话">＋</button></div><input id="search" placeholder="搜索已加载会话" aria-label="搜索会话"><label class="project-filter-label" for="project-filter">项目</label><select id="project-filter" aria-label="按项目筛选"><option value="">全部项目</option></select><div id="permission"></div><div id="sessions"></div><button id="more-sessions" class="subtle" hidden>加载更多会话</button><div id="session-count" class="muted"></div></section>
-<main><header><div><div class="eyebrow">LOCAL CONVERSATIONS</div><h1 id="heading">选择一个 Agent</h1></div><span class="badge" id="state">就绪</span></header><div id="notice" role="status"></div><div id="messages" aria-live="polite"><div class="welcome"><div class="welcome-icon">M</div><h2>让对话回到一起</h2><p>发现本机 Agent，按需浏览历史，<br>用各自的原生 CLI 继续对话。</p><div class="steps"><span>01 选择 Agent</span><span>02 授权工作目录</span><span>03 开始对话</span></div></div></div><button id="more-messages" class="subtle" hidden>加载更多消息</button><footer><div class="workspace"><label for="workspace">工作目录</label><select id="workspace"><option value="">请先授权一个目录</option></select><button id="add-workspace" class="subtle">添加目录</button></div><div class="model-row"><label for="model">模型</label><select id="model" aria-label="选择模型"><option value="">沿用原生配置</option></select></div><form id="composer"><textarea id="prompt" rows="3" placeholder="输入消息…  Ctrl + Enter 发送" aria-label="消息"></textarea><div class="compose-bottom"><span id="mode">新建对话 · 仅启动本机 CLI</span><div><button type="button" id="cancel" hidden>停止</button><button type="submit" id="send">发送消息 <span>↗</span></button></div></div><p id="send-reason" class="send-reason" role="status"></p></form><p class="footnote">历史授权仅属于本面板。续聊会启动原生进程，不会接管其他终端中的活动对话。</p></footer></main></div></body></html>
+<body>
+<template id="welcome">
+  <div class="welcome">
+    <svg viewBox="0 0 64 64" aria-hidden="true"><path fill="currentColor" d="M8 56 20 30Q28 5 44 14L58 15 46 22Q46 37 34 41L18 50 31 36Z"/><path fill="var(--surface)" d="M16 45 Q34 15 39 25Q40 31 16 45"/><circle cx="39" cy="18" r="2" fill="white"/></svg>
+    <h2>今天想做什么？</h2>
+    <p>选择项目继续对话，或在下方输入新任务</p>
+  </div>
+</template>
+<div class="shell">
+<aside id="sidebar">
+  <div class="brand"><b>Magpie</b><span>Agent Hub</span>
+    <button id="collapse-sidebar" class="sidebar-toggle" type="button" aria-label="收起侧栏" aria-expanded="true">◧</button>
+  </div>
+  <div class="runtime-bar">
+    <select id="runtime" aria-label="运行环境"><option value="local">本机</option></select>
+    <button id="refresh" class="subtle">刷新状态</button>
+  </div>
+  <div class="agent-bar"><div id="agents"></div><button id="agent-settings-toggle" aria-controls="agent-settings" aria-expanded="false" title="选择 Agent 与主题" aria-label="选择 Agent 与主题">⋯</button></div>
+  <div id="agent-settings" hidden>
+    <h2>显示 Agent</h2><div id="agent-visibility"></div>
+    <label>主题 <select id="theme" aria-label="选择主题"><option value="system">跟随系统</option><option value="meadow">薄荷草地</option><option value="dusk">暮色紫藤</option><option value="peach">暖杏纸张</option><option value="ocean">深海蓝</option></select></label>
+    <div class="background-actions"><label class="file-button">本地背景<input id="background-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" aria-describedby="background-status"></label><button id="clear-background" type="button">清除背景</button></div>
+    <span id="background-status" role="status">背景仅保存在此浏览器</span>
+  </div>
+<section class="sessions" id="history" aria-label="项目与会话">
+  <div class="section-head"><h2>对话</h2><button id="new" type="button" aria-label="新建对话" title="新建对话">＋</button></div>
+  <input id="search" placeholder="搜索项目或会话" aria-label="搜索已加载的项目或会话">
+  <select id="project-filter" aria-label="按项目筛选"><option value="">全部项目</option></select>
+  <div id="permission"></div>
+  <div id="sessions">
+    <details class="session-section" open>
+      <summary><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m15 3 6 6-3 1-4 5-1 4-8-8 4-1 5-4zM9 15l-6 6"/></svg>置顶</summary>
+      <div id="pinned-items"></div>
+    </details>
+    <div id="custom-sections"></div>
+    <details class="session-section" open>
+      <summary><span class="folder-icon" aria-hidden="true"></span>项目</summary>
+      <div id="project-items"></div>
+    </details>
+  </div>
+  <button id="more-sessions" class="subtle" hidden>加载更多会话</button>
+  <div id="session-count" class="muted"></div>
+</section>
+</aside>
+<main>
+<header>
+  <button id="expand-sidebar" class="sidebar-toggle" type="button" aria-label="展开侧栏" aria-controls="sidebar" title="展开侧栏">◧</button>
+  <button id="toggle-history" aria-controls="history" aria-expanded="false" aria-label="切换侧栏">☰</button>
+  <div class="title"><div id="mode">本机直连</div><h1 id="heading">选择 Agent</h1></div>
+  <span class="badge" id="state">就绪</span>
+</header>
+<div id="notice" role="status"></div>
+<div id="messages" aria-live="polite"></div>
+<button id="more-messages" class="subtle" hidden>加载更多消息</button>
+<footer>
+  <details id="failed-draft" hidden><summary>查看上次发送失败的原始输入</summary>
+    <textarea id="failed-text" readonly aria-label="上次发送失败的原始输入"></textarea>
+  </details>
+  <form id="composer">
+    <div id="attachments"></div>
+    <input hidden type="file" multiple id="file-input" accept=".png,.jpg,.jpeg,.webp,.txt,.md,.csv,.json,.py,.js,.ts,.tsx,.jsx,.html,.css,.xml,.yaml,.yml,.toml,.log,.sql,.rs,.go,.java,.c,.h,.cpp">
+    <textarea id="prompt" rows="2" placeholder="输入任务，或拖入文件…" aria-label="消息"></textarea>
+    <div class="compose-bottom">
+      <button type="button" id="add" popovertarget="add-menu" aria-label="添加附件或目录" title="添加附件或目录">＋</button>
+      <div id="add-menu" popover>
+        <button id="choose-file" type="button">添加照片和文件</button>
+        <small>图片使用原生接口，文本随消息发送。最多 6 个，共 6 MB。</small>
+        <button id="add-workspace" type="button">授权工作目录…</button>
+      </div>
+      <label class="picker workspace-picker">
+        <span class="folder-icon" aria-hidden="true"></span>
+        <select id="workspace" aria-label="选择工作目录"><option value="">请先授权目录</option></select>
+      </label>
+      <label class="picker model-picker">
+        <select id="model" aria-label="选择模型"><option value="">沿用原生配置</option></select>
+      </label>
+      <select id="effort" aria-label="推理强度" hidden></select>
+      <button type="button" id="retry-poll" hidden>恢复查询</button>
+      <button type="button" id="cancel" hidden>停止</button>
+      <button type="submit" id="send" aria-label="发送消息" title="发送消息" disabled>↑</button>
+    </div>
+    <p id="send-reason" class="send-reason" role="status"></p>
+  </form>
+
+  <p class="footnote">本地直连 · Enter 发送，Shift + Enter 换行</p>
+</footer></main></div>
+<dialog id="metadata-dialog" aria-labelledby="metadata-title">
+  <form id="metadata-form">
+    <h2 id="metadata-title"></h2>
+    <p id="metadata-id"></p>
+    <label id="rename-field">新名称<input id="metadata-name" autocomplete="off" required></label>
+    <p id="metadata-help"></p>
+    <p id="metadata-result" role="status"></p>
+    <div class="metadata-buttons">
+      <button id="metadata-pin" type="button" hidden>置顶</button>
+      <button id="metadata-close" type="button">关闭</button>
+      <button id="metadata-save" type="submit" hidden>保存名称</button>
+    </div>
+  </form>
+</dialog></body></html>

@@ -1,6 +1,6 @@
 {
   "name": "magpie-agent-hub",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Local Agent conversation panel and MCP adapter",
   "type": "local-mcp-adapter",
   "transport": "stdio",

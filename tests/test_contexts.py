@@ -59,7 +59,7 @@ class ContextTests(Fixture):
 
     def test_remote_send_uses_target_parser_and_retains_original_model(self):
         self.hub.add_workspace("/project", self.runtime.id)
-        with patch("hub.remote_execution.supervised", side_effect=lambda runtime, python, command, cwd, token: command), patch("hub.remote_execution.cleanup_remote"):
+        with patch("hub.remote_execution.supervised", side_effect=lambda runtime, python, command, cwd, token, images=False: command), patch("hub.remote_execution.cleanup_remote"):
             result = self.hub.jobs.start(self.target, "容器合成消息", "/project")
         job = self.hub.jobs.get(result["job_id"])
         self.assertTrue(job.finished.wait(10))

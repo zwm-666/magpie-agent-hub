@@ -51,14 +51,15 @@ def main():
         # Replace only this in-memory adapter with the synthetic executable. No real Agent request.
         agent = hub.registry.get(target)
         agent.command = [python, args.source + "/tests/fake_agent.py"]
-        agent.help_text = "exec resume --json --model"
-        agent.resume_help_text = "--json --model"
+        agent.help_text = "exec resume --json --model --image"
+        agent.resume_help_text = "--json --model --image"
         hub.registry._model_cache.pop(target, None)
         assert hub.registry.models(target)["items"] == [{"id": "synthetic-native", "name": "Synthetic Native"}]
         print("PASS: standalone Docker worker / native title / native model projection", flush=True)
         hub.add_workspace(fixture, runtime.id)
         def request(text, sid=None):
-            result = hub.jobs.start(target, text, fixture, sid, "synthetic-native")
+            files = [{"name": "a.png", "data": "iVBORw0KGgo="}] if text == "CHECK_IMAGE" else []
+            result = hub.jobs.start(target, text, fixture, sid, "synthetic-native", attachments=files)
             job = hub.jobs.get(result["job_id"])
             if not job.finished.wait(30):
                 job.cancel()
@@ -69,6 +70,8 @@ def main():
             return job
         first = request("Docker 中文发送 🌱")
         request("Docker 续聊", first.session_id)
+        request("CHECK_IMAGE", first.session_id)
+        print("PASS: image delivered via stdin to target-only temporary file", flush=True)
         print("PASS: real docker exec stdin / JSONL / Unicode / native session ID continuation", flush=True)
         result = hub.jobs.start(target, "WAIT", fixture)
         job = hub.jobs.get(result["job_id"])
